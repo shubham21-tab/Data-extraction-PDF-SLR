@@ -1,0 +1,29 @@
+# =========================
+# Core Python utilities
+# =========================
+pandas
+openpyxl
+
+# =========================
+# PDF text extraction
+# =========================
+pypdf
+
+# =========================
+# (Future) Text processing
+# =========================
+# regex
+# nltk
+
+# =========================
+# Vector database
+# =========================
+ faiss-cpu
+
+
+# =========================
+# (Future) RAG orchestration
+# =========================
+# langchain
+# langchain-community
+
