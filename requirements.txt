@@ -5,9 +5,9 @@ pandas
 openpyxl
 
 # =========================
-# PDF text extraction
+# PDF text extraction (Docling)
 # =========================
-pypdf
+docling[pdf]
 
 # =========================
 # (Future) Text processing
@@ -16,9 +16,9 @@ pypdf
 # nltk
 
 # =========================
-# Vector database
+# Vector database (Qdrant)
 # =========================
- faiss-cpu
+qdrant-client
 
 
 # =========================
