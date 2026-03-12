@@ -8,11 +8,11 @@ from google import genai
 from src.indexing.vector_index import VectorIndex
 
 print("process started")
+
 # ------------------------
 # Paths
 # ------------------------
 
-VECTOR_STORE_DIR = Path("index/vector_store")
 OUTPUT_FILE = Path("output/heor_extraction.xlsx")
 
 
@@ -27,29 +27,29 @@ FIELDS = {
     "Literature classification (Journal Articles, HTA)": "Type of publication (e.g., Peer-reviewed journal, Health Technology Assessment report, White paper).",
     "Publication year": "Year the study was published (format: YYYY).",
     "Country": "Country or countries where the study was conducted or whose health system is analyzed.",
-    
+
     # Study Content & Methodology
     "Objective": "Primary goal and research question(s) addressed by the study.",
     "Intervention Type": "Category of intervention (e.g., Pharmaceutical, Medical Device, Surgical Procedure, Preventive Program).",
     "Intervention": "Detailed description of the health technology or intervention being evaluated.",
     "Comparators": "Benchmark comparisons (standard treatment, usual care, placebo, or alternative interventions).",
-    
+
     # Model Specification
     "Perspective of the model": "Decision-maker perspective (e.g., Health System, Societal, Payer, Patient).",
     "Economic analysis type": "Type of analysis conducted (e.g., Cost-Effectiveness Analysis, Cost-Utility Analysis, Budget Impact Analysis).",
     "Model structure": "Framework design (e.g., Decision tree, Markov model, Microsimulation, Hybrid model).",
     "Health states used in model structure": "Distinct health conditions modeled in the analysis.",
-    
+
     # Temporal & Economic Parameters
     "Time horizon": "Length of time over which costs and outcomes are projected (e.g., 5 years, lifetime).",
     "Cycle length": "Time interval between model cycles (e.g., annual, quarterly, monthly). Important for Markov models.",
     "Discount rate (%) Benefits": "Annual discount rate applied to health outcomes (QALYs, LYs). Typical range: 0-5%.",
     "Discount rate (%) Cost": "Annual discount rate applied to monetary costs. Typical range: 0-5%.",
-    
+
     # Results & Analysis Quality
     "Result - cost-effective? (Yes / No)": "Conclusion on cost-effectiveness based on ICER threshold or WTP.",
     "Is uncertainty analysis conducted? If yes, then what type?": "Sensitivity and probabilistic analysis methods used (e.g., One-way SA, PSA, Tornado diagram).",
-    
+
     # Metadata
     "PDF": "Source document filename for traceability.",
     "Location": "Geographic context or specific region/setting where findings apply.",
@@ -58,7 +58,7 @@ FIELDS = {
 
 
 # ------------------------
-# LLM Prompt
+# System Prompt
 # ------------------------
 
 SYSTEM_PROMPT = """
@@ -89,27 +89,68 @@ Output Validation:
 # Helpers
 # ------------------------
 
-def build_context(chunks, max_chars=6500):
+def build_context(chunks: list, max_chars: int = 10000) -> str:
+    """
+    Combine chunks into context string.
+    Includes section heading, deduplicates by chunk_id.
+    Sorted by page number so context flows naturally.
+    """
+    seen_ids = set()
+    unique_chunks = []
+
+    for ch in chunks:
+        cid = ch.get("chunk_id")
+        if cid not in seen_ids:
+            seen_ids.add(cid)
+            unique_chunks.append(ch)
+
+    # Sort by first page number so context reads in document order
+    unique_chunks.sort(key=lambda c: c["pages"][0] if c["pages"] else 0)
 
     parts = []
     total = 0
 
-    for ch in chunks:
-
-        part = f"[Pages {ch['pages']}]\n{ch['text']}\n\n"
-
+    for ch in unique_chunks:
+        part = (
+            f"[Pages {ch['pages']} | Section: {ch.get('section_heading', 'Unknown')}]\n"
+            f"{ch['text']}\n\n"
+        )
         if total + len(part) > max_chars:
             break
-
         parts.append(part)
         total += len(part)
 
     return "".join(parts)
 
 
-def extract_fields(client, context):
+def expand_query(client) -> str:
+    """
+    Use Gemini to expand the extraction query for better retrieval.
+    Generates a rich query covering all HEOR field topics.
+    """
+    response = client.models.generate_content(
+        model="models/gemini-2.5-flash",
+        contents=(
+            "Generate a single dense search query (max 60 words) that would retrieve "
+            "the most relevant chunks from a health economic evaluation paper. "
+            "The query should cover: study title, objective, intervention, comparator, "
+            "economic model type, model structure, health states, time horizon, cycle length, "
+            "discount rate, perspective, cost-effectiveness results, ICER, sensitivity analysis, "
+            "limitations. Return ONLY the query text, nothing else."
+        )
+    )
+    expanded = response.text.strip()
+    print(f"Expanded query: {expanded[:100]}...")
+    return expanded
 
-    fields_list = "\n".join([f'- "{field}": {FIELDS[field]}' for field in FIELDS])
+
+def extract_fields(client, context: str) -> dict:
+    """
+    Call Gemini to extract all HEOR fields from context.
+    """
+    fields_list = "\n".join(
+        [f'- "{field}": {FIELDS[field]}' for field in FIELDS]
+    )
 
     prompt = f"""
 {SYSTEM_PROMPT}
@@ -137,21 +178,14 @@ Return a JSON object with exactly these keys.
 
     text = response.text.strip()
 
-    # -------- Clean common wrappers --------
-
-    # Remove markdown ```json ``` wrappers
+    # Clean markdown wrappers if present
     if text.startswith("```"):
-        text = text.strip("`")
-        text = text.replace("json", "").strip()
+        text = text.strip("`").replace("json", "").strip()
 
-    # Try to isolate JSON object
     start = text.find("{")
     end = text.rfind("}")
-
     if start != -1 and end != -1:
         text = text[start:end + 1]
-
-    # -------- Parse JSON --------
 
     try:
         data = json.loads(text)
@@ -159,87 +193,108 @@ Return a JSON object with exactly these keys.
         print("\n----- RAW LLM OUTPUT -----\n")
         print(response.text)
         print("\n--------------------------\n")
-
         raise ValueError("LLM did not return valid JSON")
 
     return data
 
-print("enetring main")
+
+def save_to_excel(row: dict) -> None:
+    """
+    Save row to Excel with deduplication by PDF name.
+    - If PDF already exists in file → replace that row
+    - If not → append new row
+    """
+    OUTPUT_FILE.parent.mkdir(exist_ok=True)
+    pdf_name = row.get("PDF", "Unknown")
+
+    if OUTPUT_FILE.exists():
+        df = pd.read_excel(OUTPUT_FILE)
+
+        if "PDF" in df.columns and pdf_name in df["PDF"].values:
+            # Drop existing row for this PDF, then append fresh row
+            df = df[df["PDF"] != pdf_name].reset_index(drop=True)
+            df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
+            print(f"Updated existing row for: {pdf_name}")
+        else:
+            df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
+            print(f"Appended new row for: {pdf_name}")
+    else:
+        df = pd.DataFrame([row])
+        print(f"Created new Excel file for: {pdf_name}")
+
+    df.to_excel(OUTPUT_FILE, index=False)
+
+
 # ------------------------
 # Main
 # ------------------------
+
+print("entering main")
+
 
 def main():
     print("entered main")
 
     api_key = os.getenv("GOOGLE_API_KEY")
-
     if not api_key:
         raise ValueError("GOOGLE_API_KEY not set")
 
     client = genai.Client(api_key=api_key)
 
-    # Load vector index (current PDF only)
+    # Qdrant is persistent — no load() needed
     vector_index = VectorIndex()
+    print("Index ready")
 
-    index_path = VECTOR_STORE_DIR / "faiss.index"
-    metadata_path = VECTOR_STORE_DIR / "metadata.json"
+    # Step 1: Always fetch header chunk first (title, authors, year, journal)
+    # This guarantees title/publication info is always in context
+    header_results = vector_index.search(
+        "study title authors publication year journal country",
+        top_k=3
+    )
 
-    vector_index.load(index_path, metadata_path)
+    # Step 2: Expand query for HEOR content
+    query = expand_query(client)
+    content_results = vector_index.search(query, top_k=12)
 
-    print("Index loaded")
+    # Step 3: Merge — header chunks first, then content chunks
+    seen_ids = set()
+    all_results = []
+    for r in header_results + content_results:
+        cid = r.get("chunk_id")
+        if cid not in seen_ids:
+            seen_ids.add(cid)
+            all_results.append(r)
 
-    # Query for extraction
-    query = """
-economic evaluation model cost effectiveness
-intervention comparator perspective outcome discount rate
-"""
-
-    # Retrieve relevant chunks
-    results = vector_index.search(query, top_k=12)
-
-    if not results:
+    if not all_results:
         raise ValueError("No context retrieved")
 
-    context = build_context(results)
+    print(f"Retrieved {len(all_results)} unique chunks")
 
-    print("Context prepared")
+    # Step 4: Build context — header chunks always first
+    header_chunks = [r for r in all_results if r.get("section_heading") == "Document Header"]
+    other_chunks = [r for r in all_results if r.get("section_heading") != "Document Header"]
+    other_chunks.sort(key=lambda c: c["pages"][0] if c["pages"] else 0)
+    ordered = header_chunks + other_chunks
 
-    # Extract fields
+    context = build_context(ordered, max_chars=10000)
+    print(f"Context length: {len(context)} chars")
+
+    # Step 5: Extract fields
     print("Extracting fields...")
-
     data = extract_fields(client, context)
 
-    # Normalize row
-    row = {}
+    # Step 6: Normalize row
+    row = {field: data.get(field, "NA") for field in FIELDS}
 
-    for field in FIELDS:
-        row[field] = data.get(field, "NA")
+    # Set PDF name from retrieved chunks
+    row["PDF"] = all_results[0].get("source_file", "Unknown") if all_results else "Unknown"
 
-    # Get PDF name from metadata
-    if results and "source_file" in results[0]:
-        row["PDF"] = results[0]["source_file"].replace(".txt", ".pdf")
-    else:
-        row["PDF"] = "Unknown"
+    # Step 7: Save with deduplication
+    save_to_excel(row)
 
-    # Ensure output dir exists
-    OUTPUT_FILE.parent.mkdir(exist_ok=True)
-
-    # Append to existing Excel (always)
-    if OUTPUT_FILE.exists():
-
-        df_old = pd.read_excel(OUTPUT_FILE)
-
-        df_new = pd.DataFrame([row])
-
-        df = pd.concat([df_old, df_new], ignore_index=True)
-
-    else:
-        df = pd.DataFrame([row])
-
-    df.to_excel(OUTPUT_FILE, index=False)
-
-    print("\nExtraction appended to Excel")
+    print("\nExtraction complete")
     print("Saved to:", OUTPUT_FILE.resolve())
+
+
 if __name__ == "__main__":
     main()

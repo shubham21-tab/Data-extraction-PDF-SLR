@@ -3,17 +3,9 @@ from pathlib import Path
 from src.indexing.vector_index import VectorIndex
 
 
-VECTOR_STORE_DIR = Path("index/vector_store")
-
-
 def main():
 
-    index_path = VECTOR_STORE_DIR / "faiss.index"
-    metadata_path = VECTOR_STORE_DIR / "metadata.json"
-
     vector_index = VectorIndex()
-
-    vector_index.load(index_path, metadata_path)
 
     print("\nVector index loaded.\n")
 
@@ -29,11 +21,12 @@ def main():
         print("\nTop Results:\n")
 
         for res in results:
-
-            print(f"Rank: {res['rank']}")
-            print(f"Cosine Similarity: {res['score']:.4f}")
-            print(f"Pages: {res['pages']}")
-            print("Text Preview:")
+            print(f"Rank:             {res['rank']}")
+            print(f"Cosine Similarity:{res['score']:.4f}")
+            print(f"Pages:            {res['pages']}")
+            print(f"Section:          {res['section_heading']}")
+            print(f"Source:           {res['source_file']}")
+            print(f"Text Preview:")
             print(res["text"][:300])
             print("-" * 50)
 

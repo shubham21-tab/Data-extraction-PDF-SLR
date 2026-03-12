@@ -15,7 +15,7 @@ def get_single_pdf(pdf_dir: Path) -> Path:
     pdf_files = list(pdf_dir.glob("*.pdf"))
     if not pdf_files:
         raise FileNotFoundError(f"No PDF files found in {pdf_dir}")
-    return pdf_files[2]
+    return pdf_files[1]
 
 
 def save_text(text: str, output_path: Path) -> None:
